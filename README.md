@@ -4,6 +4,8 @@ halfexec is a small userland ELF loader for Linux x64, written in FASM. It runs 
 
 This is the companion code for the tmp.0ut article at https://tmpout.sh/5/13.html
 
+Check also [halfshelf](https://github.com/guitmz/halfshelf) and [phork](https://github.com/guitmz/phork)
+
 ## What it can run
 
 * Static binaries, both classic and PIE
