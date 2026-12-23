@@ -16,7 +16,7 @@ entry $
 ;   [rsp + 8]  = argv[0]
 ;   [rsp + 16] = argv[1]
 ;
-; halfexec wants one target path, and later it rebuilds the target argv so its 
+; halfexec wants one target path, and later it rebuilds the target argv so its
 ; argv[0] becomes the path received as argv[1]
     mov rcx, [rsp]                                               ; this is our own initial stack from the kernel, the target gets a rebuilt one later
     cmp rcx, 2
@@ -73,7 +73,7 @@ entry $
         add rbx, 8                                               ; envp entries are plain pointers, 8 bytes apart on x64
         jmp .find_debug_env
     .done_debug_env:
-; Stage the target file. Everything later reads its bytes from this mapping
+; Stage the target file. Everything later reads its bytes from this mapping right here
     mov rdi, [targetPath]
     lea rbx, [fstat]
     call stageFile
@@ -97,7 +97,7 @@ include "runtime/validate.inc"
 ; is normal stack growth once the target is running.
 allocateStack:
     xor rdi, rdi
-    mov rsi, STACK_SIZE + PAGE_SIZE                              ; sized well beyond what argv/envp/auxv plus their copied strings should ever need
+    mov rsi, STACK_SIZE + PAGE_SIZE                              ; sized well beyond what argv/envp/auxv plus their copied strings needs
     movzx edx, byte [stackProt]                                  ; ET_EXEC honors PT_GNU_STACK here, ET_DYN mprotects again in processPhdrs
     mov r10, MAP_PRIVATE or MAP_ANON
     mov r8, -1
@@ -106,7 +106,7 @@ allocateStack:
     syscall
     test rax, rax
     js mmapFailed
-    ; The lowest page stays unreadable so a stack overflow faults right away
+    ; The lowest page stays unreadable so a stack overflow faults fast
     mov rdi, rax
     mov rsi, PAGE_SIZE
     xor edx, edx
@@ -394,7 +394,7 @@ enterExecTrampoline:
     mov [rdi + EXEC_CTX.interp_entry], rax
     lea rax, [rdi + sizeof.EXEC_CTX]
     jmp rax
-; Error helpers. I started with a single generic error for everything but it 
+; Error helpers. I started with a single generic error for everything but it
 ; meant opening a debugger and stepping through the code to find where it was
 ; crashing. This took me a moment to write but saved me hours later
 unsupportedType:
@@ -443,7 +443,7 @@ archPrctlFailed:
     jmp writeError
 
 writeError:
-    mov rdi, STDERR                                              
+    mov rdi, STDERR
     mov rax, SYS_WRITE
     syscall
     mov [exitStatus], 1
@@ -567,8 +567,8 @@ invalidArch:
     jmp writeError
 ; Arrivederci!
 exit:
-    mov dil, byte [exitStatus]                    
-    mov rax, SYS_EXIT                             
+    mov dil, byte [exitStatus]
+    mov rax, SYS_EXIT
     syscall
 include "runtime/trampoline.inc"
 

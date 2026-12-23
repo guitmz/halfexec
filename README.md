@@ -25,7 +25,7 @@ As an extra over `execve`, halfexec applies simple relocations and sets up TLS f
 
 ## Build
 
-You need `fasm`, and `gcc` plus a static `busybox` for the tests.
+You need `fasm`, and `gcc` plus `busybox` for the tests.
 
 ```sh
 make
@@ -44,6 +44,14 @@ Set `HALFEXEC_DEBUG=1` to print what the loader is doing.
 ```sh
 HALFEXEC_DEBUG=1 ./halfexec /bin/true
 ```
+
+A dynamic program, loaded together with its interpreter
+
+![Debug output for a dynamic program](screenshots/dynamic.png)
+
+A static program with a fixed address, started through the trampoline
+
+![Debug output for a static program](screenshots/static.png)
 
 ## Tests
 
