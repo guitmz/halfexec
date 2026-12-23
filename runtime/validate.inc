@@ -47,7 +47,7 @@
     jmp unsupportedType                               ; anything besides ET_EXEC/ET_DYN (ET_REL, ET_CORE, etc) has no business being executed directly
 
 ; ET_EXEC pre scan.
-; ET_EXEC wants fixed addresses. This pass just gathers the facts the child
+; ET_EXEC wants fixed addresses. This pass just gathers the facts the
 ; trampoline will need
 execPrepare:
     mov [baseAddr], 0
@@ -56,7 +56,7 @@ execPrepare:
     mov byte [hasDynamic], 0                             ; not read by the ET_EXEC path today, reset anyway so nothing leaks in from a previous image
     mov byte [hasTls], 0
     mov byte [stackProt], PROT_READ or PROT_WRITE        ; default permissions unless a PT_GNU_STACK phdr overrides them below
-    lea rbx, [buffer]
+    mov rbx, [buffer]
     add rbx, [ehdr.phoff]                               ; rbx now walks the on disk phdr table directly, bounds checked by CHECK_PHDR_TABLE above
     xor ecx, ecx
     movzx ecx, word [ehdr.phnum]
@@ -91,7 +91,7 @@ execPrepare:
         lea rsi, [dbgInterpFoundMsg]
         mov rdx, dbgInterpFoundMsgLen
         call debugWrite
-        lea rax, [buffer]
+        mov rax, [buffer]
         add rax, [phdr.offset]                         ; rax now points at the interpreter path string inside the staged file buffer
         mov rdx, [phdr.filesz]                         ; rdx and not rcx, since rcx is this loop's phdr counter
         dec rdx                                     ; phdr.filesz includes the NUL, so the last byte to check sits at filesz - 1
@@ -172,7 +172,7 @@ scanDynImage:
     mov qword [imageMaxVaddr], 0                    ; 0 is a safe starting low bound, any vaddr will end up higher once the scan runs
 
     ; Walk the on disk phdr table straight out of the staged file image.
-    lea rbx, [buffer]
+    mov rbx, [buffer]
     add rbx, [ehdr.phoff]                           ; same on disk phdr walk as the ET_EXEC path above, just building a span instead of hunting for TLS/interp here
     xor ecx, ecx
     movzx ecx, word [ehdr.phnum]
@@ -193,6 +193,12 @@ scanDynImage:
         jne .scanDynNext
         cmp qword [phdr.memsz], 0
         je .scanDynNext                                     ; a PT_LOAD with memsz 0 reserves nothing and would corrupt the min/max span if it were let through
+
+        mov rax, [phdr.align]
+        cmp rax, [imageAlign]
+        jbe .alignKnown
+        mov [imageAlign], rax
+        .alignKnown:
 
         ; Convert the segment's virtual range into a full page rounded mapping
         ; range. mmap/mprotect operate on whole pages, so the reservation
@@ -231,13 +237,14 @@ scanDynImage:
 
 ; Reserve an address window large enough for the whole PT_LOAD span.
 ; The chosen load bias is:
-;   reserved_base - lowest_load_vaddr
+;   reserved_base - lowest_load_vaddr, rounded up to the largest p_align
 getDynAddr:
     lea rsi, [dbgReserveDynMsg]
     mov rdx, dbgReserveDynMsgLen
     call debugWrite
     xor rdi, rdi
     mov rsi, [imageSpanSize]
+    add rsi, [imageAlign]                                   ; slack for the rounding below
     mov rdx, PROT_READ or PROT_WRITE
     mov r10, MAP_PRIVATE or MAP_ANON
     mov r8, -1                                              ; no fd backs this reservation
@@ -248,6 +255,11 @@ getDynAddr:
     js mmapFailed
     mov rdx, [imageMinVaddr]
     sub rax, rdx                                            ; bias = reserved base - lowest vaddr, gets added to every phdr.vaddr later when segments are actually mapped
+    mov rcx, [imageAlign]
+    dec rcx
+    add rax, rcx
+    not rcx
+    and rax, rcx
     mov qword [baseAddr], rax
     lea rsi, [dbgLoadBiasMsg]
     mov rdx, dbgLoadBiasMsgLen

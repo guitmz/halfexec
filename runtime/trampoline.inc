@@ -1,12 +1,9 @@
 ; ET_EXEC is awkward because fixed PT_LOAD mappings can stomp on the running
 ; loader. The way around that is to copy this trampoline to scratch memory,
-; jump there in the child, and only then start claiming fixed addresses.
-;
-; Do not quote me on this, but I think this is the only way to do an ET_EXEC
-; fork + exec without another helper program.
+; jump there, and only then start claiming fixed addresses
 ;
 ; Input:
-;   rdi = EXEC_CTX written by the parent path in forkTransformExec
+;   rdi = EXEC_CTX written by enterExecTrampoline
 ;
 ;   1. map PT_LOAD at fixed addresses
 ;   2. apply the small supported relocation subset
@@ -15,7 +12,7 @@
 
 execTrampolineStart:
     mov rbx, rdi                                        ; EXEC_CTX pointer, kept in a callee register since rdi becomes a syscall argument almost immediately
-    mov r12, [rbx + EXEC_CTX.file_ptr]                  ; file_ptr is the parent's already mapped/staged copy of the target file's bytes
+    mov r12, [rbx + EXEC_CTX.file_ptr]                  ; file_ptr is the staged copy of the target file's bytes
     mov r13, [rbx + EXEC_CTX.phoff]
     add r13, r12                                        ; r13 walks the phdr table directly inside the target's own bytes, no separate scratch copy needed here
     mov r14, [rbx + EXEC_CTX.phentsize]
@@ -154,10 +151,10 @@ execTrampolineStart:
         dec r15
         jmp .shloop
 
-    ; The parent already built the target stack, so the trampoline just has to
+    ; The loader already built the target stack, so the trampoline just has to
     ; restore it
     .jumpEntry:
-    mov rsp, [rbx + EXEC_CTX.stack_ptr]                 ; argv/envp/auxv were already laid out on this stack by the parent, the trampoline never builds it itself
+    mov rsp, [rbx + EXEC_CTX.stack_ptr]                 ; argv/envp/auxv were already laid out on this stack by the loader
     xor ebp, ebp
     xor eax, eax
     xor edx, edx                                        ; rdx is the ABI mandated atexit registration pointer handed to the entry point, cleared since there is none
@@ -170,7 +167,7 @@ execTrampolineStart:
     jmp r11
 
     .fail:
-    mov edi, 1                                          
+    mov edi, 1
     mov eax, SYS_EXIT
     syscall
 

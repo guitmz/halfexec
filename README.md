@@ -13,17 +13,19 @@ Check also [halfshelf](https://github.com/guitmz/halfshelf) and [phork](https://
 * Binaries built without libc, in C or plain assembly
 * Real world tools such as busybox
 
-Fixed address (ET_EXEC) programs are started in a forked child. A tiny trampoline is copied to scratch memory first so the loader does not overwrite itself while mapping the target. The parent waits and returns the child's exit code.
+Fixed address (ET_EXEC) programs may land on top of the loader. A tiny trampoline is copied to scratch memory first and maps the target from there.
+
+As an extra over `execve`, halfexec applies simple relocations and sets up TLS for programs without an interpreter. Programs with a libc do this themselves, but tiny ones without startup code can rely on it.
 
 ## Limits
 
-* Target files must be 1 MB or smaller
 * Only RELATIVE and IRELATIVE relocations are handled for PIE files without an interpreter
+* `/proc/self/exe` points to halfexec, so library paths using `$ORIGIN` do not work
 * Linux x64 only
 
 ## Build
 
-You need `fasm`, and `gcc` for the test programs.
+You need `fasm`, and `gcc` plus a static `busybox` for the tests.
 
 ```sh
 make

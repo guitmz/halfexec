@@ -14,6 +14,7 @@ NOLIBC_PIE_C := /tmp/nolibc_pie_c
 NOLIBC_EXEC_ASM := /tmp/exec_asm
 ARGV_EXEC_C := /tmp/argv_exec_c
 ARGV_PIE_C := /tmp/argv_pie_c
+BAD_PHOFF := /tmp/bad_phoff
 
 COMMON_CFLAGS := -Wall -Wextra
 NOLIBC_CFLAGS := -nostdlib -fno-stack-protector -Wl,--build-id=none
@@ -25,7 +26,7 @@ define run_expect
 	status=$$?; \
 	if [ $$status -ne $(2) ]; then \
 		echo "FAIL: ./$(LOADER) $(1) exited $$status, expected $(2)"; \
-		exit $$status; \
+		exit 1; \
 	fi
 endef
 
@@ -110,14 +111,18 @@ run: $(LOADER) binaries
 	$(call run_expect,$(LIBC_EXEC_DYN),13)
 	$(call run_expect,$(LIBC_PIE_DYN),13)
 	$(call run_expect,$(LIBC_PIE_STATIC),13)
-	$(call run_expect,/usr/bin/busybox false,1)
+	$(call run_expect,/usr/bin/busybox sh -c 'exit 42',42)
 	$(call run_expect,/usr/bin/busybox true,0)
 	$(call run_expect,/usr/bin/busybox echo hi,0)
 	$(call run_expect,/usr/bin/busybox ls /tmp,0)
+	# A phdr table far outside the file must be rejected, not read
+	cp $(NOLIBC_PIE_C) $(BAD_PHOFF)
+	printf XXXXXXXX | dd of=$(BAD_PHOFF) bs=1 seek=32 conv=notrunc status=none
+	./$(LOADER) $(BAD_PHOFF) 2>&1 | grep layout
 
 # Not a test, it shows the loader's syscalls while it runs /bin/true
 trace: $(LOADER)
 	strace ./$(LOADER) /bin/true
 
 clean:
-	rm -f $(LOADER) $(SAMPLES)
+	rm -f $(LOADER) $(SAMPLES) $(BAD_PHOFF)

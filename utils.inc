@@ -1,15 +1,11 @@
-SYS_READ        = 0x0
 SYS_WRITE       = 0x1
 SYS_OPEN        = 0x2
 SYS_CLOSE       = 0x3
-SYS_PREAD64     = 0x11
 SYS_FSTAT       = 0x5
 SYS_MMAP        = 0x9
 SYS_MPROTECT    = 0xa
 SYS_EXIT        = 0x3c
 SYS_ARCH_PRCTL  = 0x9e
-SYS_FORK        = 0x39
-SYS_WAIT4       = 0x3d
 
 STDOUT  = 0x1
 STDERR  = 0x2
@@ -40,7 +36,6 @@ ET_EXEC         = 0x2
 EM_X86_64       = 0x3e
 EV_CURRENT      = 0x1
 
-BUFFER_SIZE     = 1048576
 ; Auxv entries to either keep or patch while rebuilding the target stack
 AT_NULL           = 0x0
 AT_PHDR           = 0x3
@@ -243,7 +238,7 @@ virtual at 0
   RELA RELA
   sizeof.RELA = $ - RELA
 end virtual
-; Scratch context copied into the ET_EXEC child trampoline. The parent fills
+; Scratch context read by the ET_EXEC trampoline. The loader fills
 ; this in before jumping into the scratch mapped trampoline code
 struc EXEC_CTX {
     .file_ptr      rq 1
