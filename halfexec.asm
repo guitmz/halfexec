@@ -1,11 +1,12 @@
-format ELF64 executable 3
+; Loaded high so the heap starts above targets that sit at the usual 0x400000
+format ELF64 executable 3 at 0x10000000
 
 include "utils.inc"
 ;   1. read and validate the target ELF
 ;   2. map the main image
 ;   3. optionally load PT_INTERP
 ;   4. rebuild the initial process stack
-;   5. jump directly or via the ET_EXEC child trampoline
+;   5. jump directly or via the ET_EXEC trampoline
 segment readable executable
 entry $
 ; Parse the loader's own initial stack
@@ -15,7 +16,7 @@ entry $
 ;   [rsp + 8]  = argv[0]
 ;   [rsp + 16] = argv[1]
 ;
-; halfexec wants one target path, and later it rebuilds the target argv so its 
+; halfexec wants one target path, and later it rebuilds the target argv so its
 ; argv[0] becomes the path received as argv[1]
     mov rcx, [rsp]                                               ; this is our own initial stack from the kernel, the target gets a rebuilt one later
     cmp rcx, 2
@@ -30,7 +31,7 @@ entry $
 ; Scan envp once and set debug check byte accordingly. A bit hacky I suppose
 ; but we are here already so might as well
 ; Doing this scan before opening the target means every step after this
-; point, including the open/fstat/mmap calls below, can already report
+; point, including the staging below, can already report
 ; through debugWrite the moment HALFEXEC_DEBUG flips the flag on.
     mov byte [debugEnabled], 0
     lea rbx, [rsp + rcx * 8 + 16]                                ; steps over argc, the rcx argv pointers, and argv's own NULL to land on envp[0]
@@ -72,42 +73,18 @@ entry $
         add rbx, 8                                               ; envp entries are plain pointers, 8 bytes apart on x64
         jmp .find_debug_env
     .done_debug_env:
-; Open the target file for reading
-    mov rdi, [targetPath]                                              ; same pointer stashed above, now handed to open()
-    mov rsi, O_RDONLY
-    xor rdx, rdx
-    mov rax, SYS_OPEN
-    syscall
+; Stage the target file. Everything later reads its bytes from this mapping right here
+    mov rdi, [targetPath]
+    lea rbx, [fstat]
+    call stageFile
     test rax, rax
     js openFailed
-    mov [targetFd], rax
-; Get the target file size for bounds checks and to know how many bytes to use
-    mov rdi, [targetFd]
-    lea rsi, [fstat]
-    mov rax, SYS_FSTAT
-    syscall
-    test rax, rax
-    js fstatFailed
-; Put the entire target file in memory. The PT_LOAD mapping code copies segment
-; bytes out of this buffer into the final mappings
-    cmp qword [fstat.st_size], BUFFER_SIZE                                              ; BUFFER_SIZE is a fixed 1 mb arena, anything larger cannot be staged at all
-    jg fileTooLarge
-    mov rdi, [targetFd]
-    lea rsi, [buffer]
-	    mov rdx, [fstat.st_size]
-	    mov rax, SYS_READ
-	    syscall
-	    cmp rax, [fstat.st_size] ; a short read here would leave buffer only partially populated
-	    jne fileReadFailed
-	; The whole file lives in buffer, but the rest of the loader talks to the
-	; main ELF header through the dedicated ehdr scratch struct. Keep those two
-	; views in sync before validate.inc starts reading named EHDR fields
-	    lea rsi, [buffer]
-	    lea rdi, [ehdr]
-	    mov ecx, sizeof.EHDR
-	    rep movsb
-; Delay close(). The fd stays open for now because it is still used later by
-; pread64() while walking the main PHDR table
+    mov [buffer], rax
+; The rest of the loader reads the header through the ehdr scratch struct
+    mov rsi, rax
+    lea rdi, [ehdr]
+    mov ecx, sizeof.EHDR
+    rep movsb
 include "runtime/validate.inc"
 ; Allocate a custom target stack mapping
 ;   * create the RW stack mapping that will be populate
@@ -120,7 +97,7 @@ include "runtime/validate.inc"
 ; is normal stack growth once the target is running.
 allocateStack:
     xor rdi, rdi
-    mov rsi, STACK_SIZE                                          ; sized well beyond what argv/envp/auxv plus their copied strings should ever need
+    mov rsi, STACK_SIZE + PAGE_SIZE                              ; sized well beyond what argv/envp/auxv plus their copied strings needs
     movzx edx, byte [stackProt]                                  ; ET_EXEC honors PT_GNU_STACK here, ET_DYN mprotects again in processPhdrs
     mov r10, MAP_PRIVATE or MAP_ANON
     mov r8, -1
@@ -129,7 +106,16 @@ allocateStack:
     syscall
     test rax, rax
     js mmapFailed
-    mov qword [stackAddr], rax
+    ; The lowest page stays unreadable so a stack overflow faults fast
+    mov rdi, rax
+    mov rsi, PAGE_SIZE
+    xor edx, edx
+    mov rax, SYS_MPROTECT
+    syscall
+    test rax, rax
+    js mprotectFailed
+    add rdi, PAGE_SIZE
+    mov [stackAddr], rdi
     lea rsi, [dbgStackMsg]
     mov rdx, dbgStackMsgLen
     mov rax, [stackAddr]
@@ -145,7 +131,7 @@ allocateStack:
 ;     segment
 ; Only reached for ET_DYN targets. ET_EXEC already branched to execAfterStack
 ; above, since its own PHDR table was pre scanned by execPrepare in
-; validate.inc and none of it needs remapping before the fork/trampoline
+; validate.inc and none of it needs remapping before the trampoline
 ; dance later on. baseAddr here is the non zero load bias getDynAddr picked,
 ; not the zero bias an ET_EXEC image uses.
 ;
@@ -154,20 +140,15 @@ allocateStack:
 ; getDynAddr. This second pass copies bytes in and sets final permissions
 processPhdrs:
     mov qword [phdrRuntime], 0
-    mov r9, [ehdr.phoff]                                         ; r9 walks the on disk phdr table by file offset, bx below counts which entry
+    mov r9, [ehdr.phoff]                                         ; r9 walks the staged phdr table by file offset, bx below counts which entry
     xor rbx, rbx
+    mov r12, [buffer]                                            ; r12 and r13 are the mapSegment inputs
+    mov r13, [baseAddr]
     .loopPhdr:
-        ; Each pass reads one phdr straight from disk into the shared scratch
-        ; struct below, rather than parsing it out of the buffer we already
-        ; staged in memory. That is what "Delay close()" earlier bought us.
-        mov rdi, [targetFd]
-        lea rsi, [phdr]
-        movzx edx, word [ehdr.phentsize]                         ; already validated equal to sizeof.PHDR earlier, so this always fills the struct fully
-        mov r10, r9                                              ; r10 is pread64 file offset argument, avoids a separate seek to walk the table
-        mov rax, SYS_PREAD64
-        syscall
-        cmp rax, sizeof.PHDR                                     ; a short read here would feed a partly garbage phdr into every check below
-        jne phdrReadFailed
+        lea rsi, [r12 + r9]
+        lea rdi, [phdr]
+        mov ecx, sizeof.PHDR
+        rep movsb
         ; PT_GNU_STACK is a modern addition to the segment table that never
         ; existed in the original ELF spec. It carries no bytes to load, only
         ; the executable stack flag GNU tooling started emitting once NX
@@ -194,7 +175,7 @@ processPhdrs:
             je invalidInterpPath
             CHECK_FILE_RANGE [phdr.offset], [phdr.filesz], [fstat.st_size], invalidInterpPath
             mov byte [hasInterp], 1
-            lea rax, [buffer]
+            mov rax, [buffer]
             add rax, [phdr.offset]                                ; rax now points at the interpreter path bytes inside our staged copy of the file
             mov rcx, [phdr.filesz]                                ; filesz doubles as the path's byte length here, including its terminator
             dec rcx
@@ -256,86 +237,14 @@ processPhdrs:
             .notPhdrHost:
             cmp qword [phdr.memsz], 0                            ; some PT_LOAD entries carry no bytes at all and need nothing mapped
             je .nextPhdr
-; Page align this PT_LOAD
-; mmap and mprotect only work on whole pages, so both the start address and
-; the total size have to be rounded to PAGE_SIZE boundaries before any
-; syscall below can succeed
-            mov r15, [phdr.vaddr]
-            and r15, -PAGE_SIZE
-            push r15                                             ; saved across the mmap/copy work below, needed again for mprotect at the end
-            mov r14, [phdr.vaddr]
-            sub r14, r15                                         ; r14 is now vaddr's offset into its own page, since the mapping starts at r15
-            mov r13, [phdr.memsz]
-            add r13, r14                                         ; mapping size must also cover that offset, not just memsz
-            add r13, PAGE_SIZE - 1
-            and r13, -PAGE_SIZE                                  ; classic round up to a page boundary: add (PAGE_SIZE - 1) then mask the low bits
-            push r13                                             ; saved for the mprotect size once permissions are worked out below
-; Map RW first, fill everything, then tighten permissions. Not the fanciest
-; approach
-           push r9                                               ; r9 is our phdr file cursor, mmap wants r9 as its own offset argument
-           mov rdi, [baseAddr]
-           add rdi, r15
-           mov rsi, r13
-           mov rdx, PROT_READ or PROT_WRITE
-           mov r10, MAP_PRIVATE or MAP_ANON or MAP_FIXED         ; MAP_FIXED trusts our address math completely, a bug here overwrites us silently
-           mov r8, -1
-           xor r9, r9
-           mov rax, SYS_MMAP
-           syscall
-           test rax, rax
-           js mmapFailed                                        ; most likely means the fixed address here collides with something already mapped
-           pop r9
-           lea rsi, [dbgMapMainMsg]
-           mov rdx, dbgMapMainMsgLen
-           mov rax, [baseAddr]
-           add rax, r15
-           call debugPrintHexLine
-; Copy the file part straight out of the staged ELF image
-           mov r10, [phdr.offset]
-           mov r11, [phdr.vaddr]
-           lea rsi, [buffer + r10]                               ; buffer already holds the whole file, so segment bytes come straight out of it
-           mov rdi, [baseAddr]
-           add rdi, r11                                          ; destination is the segment's real runtime address, baseAddr is the ET_DYN load bias
-           mov rcx, [phdr.filesz]
-           .memcpy:
-               test rcx, rcx                                    ; guards filesz == 0, loop decrements before testing so a zero count would wrap around
-               jz .memcpy_done
-               lodsb
-               stosb
-               loop .memcpy
-           .memcpy_done:
-; if memsz > filesz, the difference is just bss and needs to be zeroed
-           mov r10, [phdr.memsz]
-           mov r11, [phdr.filesz]
-           cmp r10, r11
-           jl .bssIgnore                                        ; memsz < filesz was already rejected above, this is really just the equal case
-           sub r10, r11
-           mov rcx, r10
-           mov r10, [phdr.vaddr]                                 ; r10 switches meaning here, from a byte count to the segment's base address
-           mov rdi, [baseAddr]
-           add rdi, r10
-           add rdi, r11                                          ; rdi now points right after the copied file bytes, where bss begins
-           mov al, 0
-           rep stosb
-; Set the segment permissions it needs so much
-           .bssIgnore:
-               mov r8d, [phdr.flags]
-               ELF_FLAGS_TO_PROT r8d, edx                        ; same conversion as the stack case above, now for this segment's own PF_* bits
-               .phdrProtect:
-                   pop r13                                       ; restoring the page rounded size and base saved before the mmap/copy work above
-                   pop r15
-                   mov rdi, [baseAddr]
-                   add rdi, r15
-                   mov rsi, r13
-                   mov rax, SYS_MPROTECT
-                   syscall
-                   test rax, rax
-                   js mprotectFailed                             ; would mean the flags translation above produced something the kernel rejects
+            push r9
+            call mapSegment
+            pop r9
 ; Keep going until we run out of phdrs
     .nextPhdr:
         inc bx
         cmp bx, word [ehdr.phnum]                                ; ehdr.phnum caps how many entries to walk, straight from the file header
-        jge interp
+        jae interp
         movzx r10, word [ehdr.phentsize]
         add r9, r10                                              ; keeps r9 in sync with bx, advancing by exactly one phdr entry each pass
         jmp .loopPhdr
@@ -349,57 +258,101 @@ execAfterStack:
     jne loadInterp
     jmp prepareTlsAndStack
 
+; Open, stat and map a whole file read only.
+; Inputs are rdi with the path and rbx with the STAT to fill.
+; Returns the mapping in rax, or a negative errno when open fails
+stageFile:
+    mov rsi, O_RDONLY
+    xor rdx, rdx
+    mov rax, SYS_OPEN
+    syscall
+    test rax, rax
+    js .done
+    mov r8, rax                                                  ; already in place as the mmap fd
+    mov rdi, rax
+    mov rsi, rbx
+    mov rax, SYS_FSTAT
+    syscall
+    test rax, rax
+    js fstatFailed
+    xor rdi, rdi
+    mov rsi, [rbx + STAT.st_size]
+    mov rdx, PROT_READ
+    mov r10, MAP_PRIVATE
+    xor r9, r9
+    mov rax, SYS_MMAP
+    syscall
+    test rax, rax
+    js mmapFailed
+    push rax
+    mov rdi, r8
+    mov rax, SYS_CLOSE                                           ; the mapping outlives the fd
+    syscall
+    pop rax
+    .done:
+    ret
+
+; Map the PT_LOAD held in phdr, fill it and apply its final permissions.
+; Inputs are r12 with the staged file and r13 with the load bias.
+; Keeps rbx, r12 and r13
+mapSegment:
+    mov r14, [phdr.vaddr]
+    and r14, -PAGE_SIZE
+    mov r15, [phdr.vaddr]
+    sub r15, r14                                                 ; a segment need not start on a page boundary
+    add r15, [phdr.memsz]
+    add r15, PAGE_SIZE - 1
+    and r15, -PAGE_SIZE
+    add r14, r13                                                 ; r14 is the runtime page start, r15 the mapped length
+    mov rdi, r14
+    mov rsi, r15
+    mov rdx, PROT_READ or PROT_WRITE                             ; writable for now so the copy below works
+    mov r10, MAP_PRIVATE or MAP_ANON or MAP_FIXED                ; lands inside a window we already reserved
+    mov r8, -1
+    xor r9, r9
+    mov rax, SYS_MMAP
+    syscall
+    test rax, rax
+    js mmapFailed
+    lea rsi, [dbgMapMsg]
+    mov rdx, dbgMapMsgLen
+    call debugPrintHexLine
+    mov rsi, r12
+    add rsi, [phdr.offset]
+    mov rdi, r13
+    add rdi, [phdr.vaddr]
+    mov rcx, [phdr.filesz]
+    rep movsb
+    mov rcx, [phdr.memsz]
+    sub rcx, [phdr.filesz]                                       ; the rest is bss and rdi already points at it
+    xor eax, eax
+    rep stosb
+    mov r8d, [phdr.flags]
+    ELF_FLAGS_TO_PROT r8d, edx
+    mov rdi, r14
+    mov rsi, r15
+    mov rax, SYS_MPROTECT
+    syscall
+    test rax, rax
+    js mprotectFailed
+    ret
+
 include "runtime/reloc.inc"
 include "runtime/interp.inc"
 include "runtime/stack.inc"
 ; ET_EXEC is the reaaaaaally annoying one. This is heavily commented because
 ; it was a big pain to get right so I took no chances
 ; Fixed mappings can stomp on the loader, so the trick is:
-;   * parent stays behind and waits
-;   * child goes into scratch memory first
+;   * jump into a copy of the trampoline in scratch memory
 ;   * scratch code remaps the target where it wants to live
-forkTransformExec:
-    ; The parent gets to be boring and supervisory but child gets to be messy.
-    ; But the child gets the hard job here...
-    lea rsi, [dbgForkMsg]
-    mov rdx, dbgForkMsgLen
+; The staged file and the new stack sit in high memory, out of harm's way
+enterExecTrampoline:
+    lea rsi, [dbgTrampolineMsg]
+    mov rdx, dbgTrampolineMsgLen
     call debugWrite
-    mov rax, SYS_FORK
-    syscall
-    test rax, rax
-    js forkFailed
-    test rax, rax                                 ; zero means we are now executing in the child process
-    jz .child
-    mov rdi, rax
-    lea rsi, [waitStatus]
-    xor rdx, rdx
-    xor r10, r10
-    mov rax, SYS_WAIT4
-    syscall
-    test rax, rax
-    js waitFailed
-    mov eax, [waitStatus]
-    mov ecx, eax
-    and ecx, 0x7f                                 ; low 7 bits hold the terminating signal number when signaled
-    jnz .signaled
-    shr eax, 8                                    ; normal exits encode the exit code in the high byte (y tho)
-    mov [exitStatus], al
-    jmp exit
-    .signaled:
-    add ecx, 128                                  ; shell convention baby! signaled processes usually report 128 + signal
-    mov [exitStatus], cl
-    jmp exit
-    .child:
-    ; Scratch mapping layout:
-    ;   [EXEC_CTX][trampoline code][padding][staged ELF file image]
-    ; The trampoline runs entirely from this high scratch area while it remaps
-    ; the ET_EXEC PT_LOAD segments to their final fixed virtual addresses
-    mov rax, [fstat.st_size]
-    add rax, sizeof.EXEC_CTX + execTrampolineSize + 64
-    add rax, PAGE_SIZE - 1
-    and rax, -PAGE_SIZE
+    ; Scratch holds EXEC_CTX followed by the trampoline code
     xor rdi, rdi
-    mov rsi, rax
+    mov rsi, sizeof.EXEC_CTX + execTrampolineSize
     mov rdx, PROT_READ or PROT_WRITE or PROT_EXEC ; scratch area must be executable because it holds the trampoline code
     mov r10, MAP_PRIVATE or MAP_ANON
     mov r8, -1
@@ -407,26 +360,14 @@ forkTransformExec:
     mov rax, SYS_MMAP
     syscall
     test rax, rax
-    js .childFail
-    mov [scratchAddr], rax
-    lea r12, [rax + sizeof.EXEC_CTX]
-    mov [scratchCode], r12
+    js mmapFailed
+    lea rdi, [rax + sizeof.EXEC_CTX]
     lea rsi, [execTrampolineStart]
-    mov rdi, r12
     mov rcx, execTrampolineSize
     rep movsb
-    mov r13, [scratchCode]
-    add r13, execTrampolineSize
-    add r13, 15                                   ; align the copied file to 16 bytes
-    and r13, -16
-    mov [scratchFile], r13
-    lea rsi, [buffer]
-    mov rdi, r13
-    mov rcx, [fstat.st_size]
-    rep movsb
     ; fill in EXEC_CTX so the trampoline in scratch memory has everything it needs
-    mov rdi, [scratchAddr]
-    mov rax, [scratchFile]
+    mov rdi, rax                                  ; rdi carries EXEC_CTX into the trampoline
+    mov rax, [buffer]
     mov [rdi + EXEC_CTX.file_ptr], rax
     mov rax, [fstat.st_size]
     mov [rdi + EXEC_CTX.file_size], rax
@@ -451,14 +392,9 @@ forkTransformExec:
     mov rax, [interpEhdr.entry]
     add rax, [interpBaseAddr]
     mov [rdi + EXEC_CTX.interp_entry], rax
-    mov rdi, [scratchAddr]                        ; rdi carries EXEC_CTX into the trampoline
-    mov rax, [scratchCode]
+    lea rax, [rdi + sizeof.EXEC_CTX]
     jmp rax
-    .childFail:
-    mov edi, 1
-    mov eax, SYS_EXIT
-    syscall
-; Error helpers. I started with a single generic error for everything but it 
+; Error helpers. I started with a single generic error for everything but it
 ; meant opening a debugger and stepping through the code to find where it was
 ; crashing. This took me a moment to write but saved me hours later
 unsupportedType:
@@ -491,34 +427,9 @@ fstatFailed:
     mov rdx, fstatFailedMsgLen
     jmp writeError
 
-headerReadFailed:
-    lea rsi, [headerReadFailedMsg]
-    mov rdx, headerReadFailedMsgLen
-    jmp writeError
-
-fileTooLarge:
-    lea rsi, [fileTooLargeMsg]
-    mov rdx, fileTooLargeMsgLen
-    jmp writeError
-
-fileReadFailed:
-    lea rsi, [fileReadFailedMsg]
-    mov rdx, fileReadFailedMsgLen
-    jmp writeError
-
-closeFailed:
-    lea rsi, [closeFailedMsg]
-    mov rdx, closeFailedMsgLen
-    jmp writeError
-
 mmapFailed:
     lea rsi, [mmapFailedMsg]
     mov rdx, mmapFailedMsgLen
-    jmp writeError
-
-phdrReadFailed:
-    lea rsi, [phdrReadFailedMsg]
-    mov rdx, phdrReadFailedMsgLen
     jmp writeError
 
 mprotectFailed:
@@ -531,18 +442,8 @@ archPrctlFailed:
     mov rdx, archPrctlFailedMsgLen
     jmp writeError
 
-forkFailed:
-    lea rsi, [forkFailedMsg]
-    mov rdx, forkFailedMsgLen
-    jmp writeError
-
-waitFailed:
-    lea rsi, [waitFailedMsg]
-    mov rdx, waitFailedMsgLen
-    jmp writeError
-
 writeError:
-    mov rdi, STDERR                                              
+    mov rdi, STDERR
     mov rax, SYS_WRITE
     syscall
     mov [exitStatus], 1
@@ -592,29 +493,11 @@ debugPrintHexLine:
     mov rax, SYS_WRITE
     syscall
 
-    pop r11
-    pop r8
-    pop rdi
-    pop rsi
-    pop rdx
-    pop rcx
-    pop rbx
-    pop rax
-
-    push rax                                                     ; rax (the value to print) survived the restore above, saved again for the second write
-    push rbx
-    push rcx
-    push rdx
-    push rsi
-    push rdi
-    push r8
-    push r11
-
     lea rdi, [debugHexBuf]
     mov byte [rdi], '0'
     mov byte [rdi + 1], 'x'
     lea rsi, [hexDigits]
-    mov rbx, rax
+    mov rbx, [rsp + 56]                                          ; the saved rax, which is the value to print
     lea rdi, [debugHexBuf + 2]
     mov rcx, 16                                                  ; 16 hex digits needed to print a full 64bit value
     .hexLoop:
@@ -684,8 +567,8 @@ invalidArch:
     jmp writeError
 ; Arrivederci!
 exit:
-    mov dil, byte [exitStatus]                    
-    mov rax, SYS_EXIT                             
+    mov dil, byte [exitStatus]
+    mov rax, SYS_EXIT
     syscall
 include "runtime/trampoline.inc"
 

@@ -4,8 +4,6 @@ phdr        PHDR    ; scratch phdr reused while walking phdr tables
 interpStat  STAT    ; stat() result for PT_INTERP
 interpEhdr  EHDR    ; scratch ELF header for PT_INTERP
 
-targetFd        rq 1    ; main target fd for pread/read
-interpFd        rq 1    ; interpreter fd while loadInterp is doing its thing
 exitStatus      rb 1    ; final status byte returned to the shell
 hasInterp       rb 1    
 hasDynamic      rb 1    
@@ -57,12 +55,8 @@ interpImageMinVaddr rq 1    ; lowest rounded PT_LOAD address in the interpreter
 interpImageMaxVaddr rq 1    ; highest rounded PT_LOAD end in the interpreter
 interpImageSpanSize rq 1    ; full interpreter PT_LOAD span reserved before mapping
 
-waitStatus  rd 1    ; raw wait4 status from the ET_EXEC child
-scratchAddr rq 1    ; base of the child scratch reservation
-scratchCode rq 1    ; address of the copied trampoline inside scratch
-scratchFile rq 1    ; address of the copied ET_EXEC file image inside scratch
-
+imageAlign      dq PAGE_SIZE                ; largest PT_LOAD alignment in the main ET_DYN image
 stackProt       db PROT_READ or PROT_WRITE  ; final stack protection mask
 debugHexBuf     rb 19                       ; scratch buffer for "0x" + 16 hex digits + "\n"
-buffer          rb BUFFER_SIZE              ; staging buffer for the main target ELF
-interpBuffer    rb BUFFER_SIZE              ; staging buffer for PT_INTERP
+buffer          rq 1                        ; read only mapping of the main target ELF
+interpBuffer    rq 1                        ; read only mapping of PT_INTERP

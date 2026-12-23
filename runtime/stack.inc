@@ -63,7 +63,7 @@ prepareTlsAndStack:
     jne .tlsCopyFromMapped
     ; ET_EXEC has not been remapped yet at this point, so its TLS initializer
     ; still has to come from the staged file buffer
-    lea rsi, [buffer]
+    mov rsi, [buffer]
     add rsi, [tlsOffset]
     jmp .tlsCopyReady
     .tlsCopyFromMapped:
@@ -395,24 +395,17 @@ prepareStackImage:
     sub rdi, 8                                                  ; argc gets its own qword slot directly below argv[0]'s pointer
     mov rax, [targetArgc]
     mov [rdi], rax
-    mov [newStackPtr], rdi                                      ; this final value is what ends up in the child's rsp at entry
-    ; Final handoff selection.
-    ; After this point the stack image is complete. We can close the staged
-    ; file and choose the final entry mechanism:
-    ;   * ET_EXEC -> fork + scratch trampoline
+    mov [newStackPtr], rdi                                      ; this final value is what ends up in the target's rsp at entry
+    ; Final handoff selection
+    ; After this point the stack image is complete. Choose the final entry
+    ; mechanism:
+    ;   * ET_EXEC -> scratch trampoline
     ;   * PT_INTERP -> jmp into ld-linux
     ;   * otherwise -> jmp directly to the main executable entry point
-    ; From this point on the staged file descriptor is no longer needed. All
-    ; target bytes that matter have already been copied into anonymous mappings
-    mov rdi, [targetFd]
-    mov rax, SYS_CLOSE
-    syscall
-    test rax, rax
-    js closeFailed
-    ; ET_EXEC targets must switch through the child trampoline so they can
-    ; claim fixed virtual addresses without destroying the running loader
+    ; ET_EXEC targets must switch through the trampoline so they can claim
+    ; fixed virtual addresses without destroying the running loader
     cmp word [ehdr.type], ET_EXEC
-    je forkTransformExec
+    je enterExecTrampoline
     cmp byte [hasInterp], 0
     jne .jumpInterp
     mov r11, [baseAddr]
